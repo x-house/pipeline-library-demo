@@ -1,6 +1,4 @@
-//@Library('mylibrary') _
-@Library('pipeline-library-demo') _
-
+@Library('mylibrary') _
 
 import com.cleverbuilder.GlobalVars
 import com.cleverbuilder.SampleClass
