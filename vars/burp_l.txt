@@ -1,0 +1,232 @@
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ============================================================
+# Burp Suite Latest Release Downloader
+# Platform: Linux x86_64 (Intel / AMD 64-bit)
+# Source: https://portswigger.net/burp/releases
+# ============================================================
+
+BASE_URL="https://portswigger.net"
+RELEASE_URL="${BASE_URL}/burp/releases#professional"
+
+DOWNLOAD_DIR="${DOWNLOAD_DIR:-$HOME/Downloads/BurpSuite}"
+
+# Check dependencies
+for cmd in curl grep sed awk sha256sum mktemp head tr; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "[ERROR] Required command not found: $cmd"
+        exit 1
+    fi
+done
+
+# Check architecture
+ARCH="$(uname -m)"
+
+if [[ "$ARCH" != "x86_64" ]]; then
+    echo "[ERROR] This script only supports Linux x86_64."
+    echo "[ERROR] Current architecture: $ARCH"
+    exit 1
+fi
+
+PLATFORM="Linux"
+TYPE="linux"
+
+mkdir -p "$DOWNLOAD_DIR"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "================================================"
+echo "Burp Suite Latest Release Downloader"
+echo "Architecture : $ARCH"
+echo "Platform     : $PLATFORM"
+echo "Download dir : $DOWNLOAD_DIR"
+echo "================================================"
+
+# ------------------------------------------------------------
+# 1. Get latest release URL
+# ------------------------------------------------------------
+
+echo
+echo "[1/6] Getting latest release information..."
+
+curl -fsSL \
+    --retry 3 \
+    "$RELEASE_URL" \
+    -o "$TMP_DIR/releases.html"
+
+RELEASE_PATH=$(
+    grep -oE '/burp/releases/professional-community-[0-9-]+' \
+        "$TMP_DIR/releases.html" |
+    head -n 1 || true
+)
+
+if [[ -z "$RELEASE_PATH" ]]; then
+    echo "[ERROR] Cannot find release URL."
+    exit 1
+fi
+
+RELEASE_PAGE="${BASE_URL}${RELEASE_PATH}"
+
+echo "Release page: $RELEASE_PAGE"
+
+# ------------------------------------------------------------
+# 2. Get release detail page
+# ------------------------------------------------------------
+
+echo
+echo "[2/6] Downloading release detail page..."
+
+curl -fsSL \
+    --retry 3 \
+    "$RELEASE_PAGE" \
+    -o "$TMP_DIR/detail.html"
+
+# ------------------------------------------------------------
+# 3. Extract version
+# ------------------------------------------------------------
+
+echo
+echo "[3/6] Extracting version..."
+
+VERSION=$(
+    grep -oE '<h1[^>]*>Professional / Community [0-9.]+' \
+        "$TMP_DIR/detail.html" |
+    grep -oE '[0-9]+(\.[0-9]+)+' |
+    head -n 1 || true
+)
+
+if [[ -z "$VERSION" ]]; then
+    echo "[ERROR] Cannot extract Burp Suite version."
+    exit 1
+fi
+
+echo "Latest version: $VERSION"
+
+# ------------------------------------------------------------
+# 4. Build Linux x64 installer filename
+# ------------------------------------------------------------
+
+VERSION_UNDERSCORE="${VERSION//./_}"
+
+FILENAME="burpsuite_linux_v${VERSION_UNDERSCORE}.sh"
+
+echo
+echo "[4/6] Selecting Linux x64 installer..."
+echo "Installer: $FILENAME"
+
+# Verify that the expected installer exists in the release page
+if ! grep -Fq "$FILENAME" "$TMP_DIR/detail.html"; then
+    echo "[ERROR] Linux x64 installer not found on release page."
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# 5. Extract official SHA256 checksum
+# ------------------------------------------------------------
+
+echo
+echo "[5/6] Extracting official SHA256 checksum..."
+
+OPTION_BLOCK=$(
+    awk -v platform="$PLATFORM" '
+    /<option/ {
+        block = $0
+        active = 1
+    }
+
+    active && !/<option/ {
+        block = block " " $0
+    }
+
+    active && /<\/option>/ {
+        if (block ~ ("value=" platform "[ >]")) {
+            print block
+            exit
+        }
+        active = 0
+    }
+    ' "$TMP_DIR/detail.html"
+)
+
+EXPECTED_SHA=$(
+    printf '%s\n' "$OPTION_BLOCK" |
+    sed -n 's/.*sha256Checksum=\([a-fA-F0-9]*\).*/\1/p' |
+    head -n 1 |
+    tr 'A-F' 'a-f'
+)
+
+if [[ ! "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "[ERROR] Cannot extract official SHA256 checksum."
+    exit 1
+fi
+
+echo "Official SHA256: $EXPECTED_SHA"
+
+# ------------------------------------------------------------
+# 6. Download and verify
+# ------------------------------------------------------------
+
+DOWNLOAD_URL="${BASE_URL}/burp/releases/startdownload?product=desktop&version=${VERSION}&type=${TYPE}"
+
+OUTPUT="${DOWNLOAD_DIR}/${FILENAME}"
+
+echo
+echo "Download URL: $DOWNLOAD_URL"
+
+# Skip download if the existing file is already valid
+if [[ -f "$OUTPUT" ]]; then
+    CURRENT_SHA="$(sha256sum "$OUTPUT" | awk '{print $1}')"
+
+    if [[ "$CURRENT_SHA" == "$EXPECTED_SHA" ]]; then
+        echo
+        echo "[INFO] Latest version already downloaded."
+        echo "File: $OUTPUT"
+        exit 0
+    fi
+
+    echo "[INFO] Existing file checksum differs. Downloading again..."
+fi
+
+echo
+echo "[6/6] Downloading Burp Suite..."
+
+curl -fL \
+    --retry 5 \
+    --retry-delay 5 \
+    "$DOWNLOAD_URL" \
+    -o "$OUTPUT.tmp"
+
+# Verify downloaded file
+ACTUAL_SHA="$(sha256sum "$OUTPUT.tmp" | awk '{print $1}')"
+
+if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+    echo
+    echo "[ERROR] SHA256 verification failed!"
+    echo "Expected: $EXPECTED_SHA"
+    echo "Actual  : $ACTUAL_SHA"
+
+    rm -f "$OUTPUT.tmp"
+    exit 1
+fi
+
+# Move verified installer to final location
+mv "$OUTPUT.tmp" "$OUTPUT"
+
+chmod +x "$OUTPUT"
+
+echo
+echo "================================================"
+echo "Burp Suite download successful!"
+echo "================================================"
+echo "Version  : $VERSION"
+echo "Platform : Linux x64"
+echo "Filename : $FILENAME"
+echo "Location : $OUTPUT"
+echo "SHA256   : $ACTUAL_SHA"
+echo "================================================"
+echo
+echo "To install, execute:"
+echo "sudo $OUTPUT"
