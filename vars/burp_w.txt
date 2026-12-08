@@ -1,0 +1,284 @@
+
+# ============================================================
+# Burp Suite Latest Release Downloader
+# Platform: Windows x64
+# Source: https://portswigger.net/burp/releases
+# Compatible: Windows PowerShell 5.1 / PowerShell 7+
+# ============================================================
+
+$ErrorActionPreference = "Stop"
+
+$BaseUrl = "https://portswigger.net"
+$ReleaseUrl = "$BaseUrl/burp/releases#professional"
+
+$DownloadDir = Join-Path $env:USERPROFILE "Downloads\BurpSuite"
+
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) (
+    "BurpSuite-" + [guid]::NewGuid().ToString()
+)
+
+# ------------------------------------------------------------
+# Helper: Download web content
+# ------------------------------------------------------------
+
+function Get-WebContent {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Url,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputFile
+    )
+
+    Invoke-WebRequest `
+        -Uri $Url `
+        -OutFile $OutputFile `
+        -UseBasicParsing `
+        -MaximumRedirection 10
+}
+
+try {
+    # --------------------------------------------------------
+    # 0. Initialize
+    # --------------------------------------------------------
+
+    [Net.ServicePointManager]::SecurityProtocol = `
+        [Net.SecurityProtocolType]::Tls12
+
+    New-Item -ItemType Directory -Force -Path $DownloadDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
+
+    Write-Host "================================================"
+    Write-Host "Burp Suite Latest Release Downloader"
+    Write-Host "Platform     : Windows x64"
+    Write-Host "Download dir : $DownloadDir"
+    Write-Host "================================================"
+
+    # --------------------------------------------------------
+    # 1. Get latest release listing
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "[1/6] Getting latest release information..."
+
+    $ListingFile = Join-Path $TempDir "releases.html"
+
+    Get-WebContent -Url $ReleaseUrl -OutputFile $ListingFile
+
+    $ListingHtml = Get-Content -Raw -Path $ListingFile
+
+    # Extract release URLs and select the highest version.
+    # This avoids depending on the order of links on the page.
+
+    $ReleaseMatches = [regex]::Matches(
+        $ListingHtml,
+        '/burp/releases/professional-community-(\d+(?:-\d+)*)'
+    )
+
+    $ReleaseList = @()
+
+    foreach ($Match in $ReleaseMatches) {
+        $ReleasePath = $Match.Value
+        $VersionText = $Match.Groups[1].Value -replace '-', '.'
+
+        try {
+            $ParsedVersion = [version]$VersionText
+
+            $ReleaseList += [PSCustomObject]@{
+                Version = $ParsedVersion
+                Path    = $ReleasePath
+            }
+        }
+        catch {
+            continue
+        }
+    }
+
+    if ($ReleaseList.Count -eq 0) {
+        throw "Cannot find release URL on PortSwigger website."
+    }
+
+    $LatestRelease = $ReleaseList |
+        Sort-Object -Property Version -Descending |
+        Select-Object -First 1
+
+    $ReleasePage = "$BaseUrl$($LatestRelease.Path)"
+
+    Write-Host "Release page: $ReleasePage"
+
+    # --------------------------------------------------------
+    # 2. Download release detail page
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "[2/6] Downloading release detail page..."
+
+    $DetailFile = Join-Path $TempDir "detail.html"
+
+    Get-WebContent -Url $ReleasePage -OutputFile $DetailFile
+
+    $DetailHtml = Get-Content -Raw -Path $DetailFile
+
+    # --------------------------------------------------------
+    # 3. Extract version
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "[3/6] Extracting version..."
+
+    $VersionMatch = [regex]::Match(
+        $DetailHtml,
+        '<h1[^>]*>\s*Professional\s*/\s*Community\s+([0-9.]+)',
+        [System.Text.RegularExpressions.RegexOptions]::Singleline
+    )
+
+    if (-not $VersionMatch.Success) {
+        throw "Cannot extract Burp Suite version."
+    }
+
+    $Version = $VersionMatch.Groups[1].Value
+
+    Write-Host "Latest version: $Version"
+
+    # --------------------------------------------------------
+    # 4. Select Windows x64 installer
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "[4/6] Selecting Windows x64 installer..."
+
+    $VersionUnderscore = $Version -replace '\.', '_'
+
+    $FileName = "burpsuite_windows-x64_v$VersionUnderscore.exe"
+
+    if ($DetailHtml -notmatch [regex]::Escape($FileName)) {
+        throw "Windows x64 installer not found: $FileName"
+    }
+
+    Write-Host "Installer: $FileName"
+
+    # --------------------------------------------------------
+    # 5. Extract official SHA256 checksum
+    # --------------------------------------------------------
+
+    Write-Host ""
+    Write-Host "[5/6] Extracting official SHA256 checksum..."
+
+    $OptionMatches = [regex]::Matches(
+        $DetailHtml,
+        '<option\b[^>]*>.*?</option>',
+        [System.Text.RegularExpressions.RegexOptions]::Singleline
+    )
+
+    $ExpectedSha = $null
+
+    foreach ($Option in $OptionMatches) {
+        $OptionHtml = $Option.Value
+
+        if ($OptionHtml -match 'value\s*=\s*["'']?WindowsX64["''\s>]' ) {
+
+            $ShaMatch = [regex]::Match(
+                $OptionHtml,
+                'sha256Checksum\s*=\s*["'']?([a-fA-F0-9]{64})'
+            )
+
+            if ($ShaMatch.Success) {
+                $ExpectedSha = $ShaMatch.Groups[1].Value.ToLower()
+                break
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha)) {
+        throw "Cannot extract official Windows x64 SHA256 checksum."
+    }
+
+    Write-Host "Official SHA256: $ExpectedSha"
+
+    # --------------------------------------------------------
+    # 6. Download and verify
+    # --------------------------------------------------------
+
+    $DownloadUrl = "$BaseUrl/burp/releases/startdownload?product=desktop&version=$Version&type=windowsx64"
+
+    $OutputFile = Join-Path $DownloadDir $FileName
+    $TempOutput = "$OutputFile.tmp"
+
+    Write-Host ""
+    Write-Host "Download URL: $DownloadUrl"
+
+    # Skip download if existing file is valid
+
+    if (Test-Path $OutputFile) {
+
+        $CurrentSha = (
+            Get-FileHash -Path $OutputFile -Algorithm SHA256
+        ).Hash.ToLower()
+
+        if ($CurrentSha -eq $ExpectedSha) {
+            Write-Host ""
+            Write-Host "[INFO] Latest version already downloaded."
+            Write-Host "File: $OutputFile"
+            return
+        }
+
+        Write-Host "[INFO] Existing file checksum differs. Downloading again..."
+    }
+
+    Write-Host ""
+    Write-Host "[6/6] Downloading Burp Suite..."
+
+    Remove-Item $TempOutput -Force -ErrorAction SilentlyContinue
+
+    Invoke-WebRequest `
+        -Uri $DownloadUrl `
+        -OutFile $TempOutput `
+        -UseBasicParsing `
+        -MaximumRedirection 10
+
+    # Verify downloaded file
+
+    $ActualSha = (
+        Get-FileHash -Path $TempOutput -Algorithm SHA256
+    ).Hash.ToLower()
+
+    if ($ActualSha -ne $ExpectedSha) {
+
+        Write-Host ""
+        Write-Host "[ERROR] SHA256 verification failed!" -ForegroundColor Red
+        Write-Host "Expected: $ExpectedSha"
+        Write-Host "Actual  : $ActualSha"
+
+        Remove-Item $TempOutput -Force -ErrorAction SilentlyContinue
+
+        throw "Downloaded installer checksum verification failed."
+    }
+
+    # Move verified file to final destination
+
+    Move-Item -Path $TempOutput -Destination $OutputFile -Force
+
+    Write-Host ""
+    Write-Host "================================================"
+    Write-Host "Burp Suite download successful!" -ForegroundColor Green
+    Write-Host "================================================"
+    Write-Host "Version  : $Version"
+    Write-Host "Platform : Windows x64"
+    Write-Host "Filename : $FileName"
+    Write-Host "Location : $OutputFile"
+    Write-Host "SHA256   : $ActualSha"
+    Write-Host "================================================"
+    Write-Host ""
+    Write-Host "You can now run the installer:"
+    Write-Host $OutputFile
+}
+catch {
+    Write-Host ""
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+finally {
+    if (Test-Path $TempDir) {
+        Remove-Item $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
